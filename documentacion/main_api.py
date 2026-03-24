@@ -1,10 +1,13 @@
-from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import HTMLResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 import uvicorn, json, re, os, threading, urllib.request, time as _time
 from datetime import datetime
 import openpyxl
+from dotenv import load_dotenv
+load_dotenv()
+import database
 
 # ── CONFIGURACIÓN ──────────────────────────────────────────────────────────────
 TOKEN     = os.environ.get('WHAPI_TOKEN', '')
@@ -310,6 +313,7 @@ def regenerar_dashboard():
 
     output = {
         'generado_at':  mexico_now().strftime('%Y-%m-%d %H:%M:%S'),
+        'fecha':        today_str,
         'kpis': {
             'total_asignados': sum(r['total_asignado']  for r in rutas_out) or total,
             'total_reportados': sum(r['total_reportado'] for r in rutas_out),
@@ -437,7 +441,43 @@ def procesar_mensaje(msg):
             last_bop_by_phone[phone] = all_bops[0]
         print(f'[RT] DRV BOPs={all_bops} status={r["status"]}', flush=True)
 
-# ── INICIALIZACIÓN: cargar mensajes del día desde Whapi ───────────────────────
+# ── INICIALIZACIÓN: carga desde DB, fallback a Whapi ──────────────────────────
+def _descargar_mensajes_whapi(fecha_str):
+    """Descarga mensajes de hoy desde Whapi. Fallback si la BD no tiene datos."""
+    y, mo, d = int(fecha_str[:4]), int(fecha_str[5:7]), int(fecha_str[8:10])
+    d_start  = int(datetime(y, mo, d, 0, 0, 0).timestamp())
+    d_end    = int(datetime(y, mo, d, 23, 59, 59).timestamp())
+    headers  = {
+        'Authorization': f'Bearer {TOKEN}',
+        'Accept':        'application/json',
+        'User-Agent':    'Mozilla/5.0',
+    }
+    offset   = 0
+    oldest   = 9_999_999_999
+    msgs_hoy = []
+    while oldest > d_start:
+        url = f'https://gate.whapi.cloud/messages/list/{CHAT_ID}?count=100&offset={offset}'
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read())
+        except Exception as e:
+            print(f'[API] Error Whapi: {e}', flush=True)
+            break
+        msgs = data.get('messages', [])
+        if not msgs:
+            break
+        for m in msgs:
+            ts = m.get('timestamp', 0)
+            if d_start <= ts <= d_end:
+                msgs_hoy.append(m)
+            oldest = min(oldest, ts)
+        if len(msgs) < 100:
+            break
+        offset += 100
+    return msgs_hoy
+
+
 def init_today():
     global today_str
     today_str = mexico_now().strftime('%Y-%m-%d')
@@ -446,46 +486,20 @@ def init_today():
     load_xlsx(today_str)
     cargar_driver_names_desde_disco()
 
-    # Descargar mensajes de hoy ya existentes desde Whapi
-    d_start = int(datetime(int(today_str[:4]), int(today_str[5:7]), int(today_str[8:10]), 0, 0, 0).timestamp())
-    d_end   = int(datetime(int(today_str[:4]), int(today_str[5:7]), int(today_str[8:10]), 23, 59, 59).timestamp())
-
-    headers = {
-        'Authorization': f'Bearer {TOKEN}',
-        'Accept':        'application/json',
-        'User-Agent':    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    }
-    count    = 0
-    offset   = 0
-    oldest   = 9999999999
+    # 1. Intentar cargar estado desde PostgreSQL
     msgs_hoy = []
+    try:
+        msgs_hoy = database.load_day_messages(today_str)
+        print(f'[API] {len(msgs_hoy)} mensajes cargados desde BD.', flush=True)
+    except Exception as e:
+        print(f'[API] Error cargando BD: {e}', flush=True)
 
-    print(f'[API] Descargando mensajes previos de hoy...', flush=True)
-    while oldest > d_start:
-        url = f'https://gate.whapi.cloud/messages/list/{CHAT_ID}?count=100&offset={offset}'
-        try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=15) as r:
-                data = json.loads(r.read())
-        except Exception as e:
-            print(f'[API] Error descargando histórico: {e}', flush=True)
-            break
+    # 2. Fallback a Whapi si la BD no tiene mensajes de hoy y hay token
+    if not msgs_hoy and TOKEN:
+        print(f'[API] BD vacía para hoy — descargando desde Whapi...', flush=True)
+        msgs_hoy = _descargar_mensajes_whapi(today_str)
+        print(f'[API] {len(msgs_hoy)} mensajes descargados de Whapi.', flush=True)
 
-        msgs = data.get('messages', [])
-        if not msgs:
-            break
-
-        for m in msgs:
-            ts = m.get('timestamp', 0)
-            if d_start <= ts <= d_end:
-                msgs_hoy.append(m)
-            oldest = min(oldest, ts)
-
-        if len(msgs) < 100:
-            break
-        offset += 100
-
-    print(f'[API] {len(msgs_hoy)} mensajes de hoy cargados. Procesando...', flush=True)
     for m in msgs_hoy:
         procesar_mensaje(m)
 
@@ -508,7 +522,13 @@ _dash_dir = os.path.join(BASE_DIR, f'dashboard_{mexico_now().strftime("%Y_%m_%d"
 os.makedirs(_dash_dir, exist_ok=True)
 app.mount('/dashboard',   StaticFiles(directory=_dash_dir, html=True), name='dashboard')
 
-for _d, _slug in [('dashboard_2026_03_20', 'dashboard20'), ('dashboard_2026_03_21', 'dashboard21')]:
+for _d, _slug in [
+    ('dashboard_2026_03_18', 'dashboard18'),
+    ('dashboard_2026_03_19', 'dashboard19'),
+    ('dashboard_2026_03_20', 'dashboard20'),
+    ('dashboard_2026_03_21', 'dashboard21'),
+    ('dashboard_2026_03_23', 'dashboard23'),
+]:
     _p = os.path.join(BASE_DIR, _d)
     if os.path.isdir(_p):
         app.mount(f'/{_slug}', StaticFiles(directory=_p, html=True), name=_slug)
@@ -525,6 +545,23 @@ def health():
         'bops_vivos': total,
         'exitosos':  exitosos,
     }
+
+@app.get('/media/{media_id:path}')
+def proxy_media(media_id: str):
+    """Proxy para servir media de WHAPI con autenticación (imágenes de drivers)."""
+    if not TOKEN:
+        raise HTTPException(status_code=503, detail='Sin WHAPI token')
+    url     = f'https://gate.whapi.cloud/media/{media_id}'
+    headers = {'Authorization': f'Bearer {TOKEN}', 'User-Agent': 'Mozilla/5.0'}
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data         = r.read()
+            content_type = r.headers.get('Content-Type', 'image/jpeg')
+        return Response(content=data, media_type=content_type,
+                        headers={'Cache-Control': 'public, max-age=86400'})
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 @app.get('/status')
 def get_status():
@@ -639,6 +676,12 @@ async def webhook(request: Request):
 def _procesar_y_actualizar(msg):
     chat_id = msg.get('chat_id', '')
 
+    # Persistir en PostgreSQL SIEMPRE (antes de cualquier return)
+    try:
+        database.save_raw_message(msg)
+    except Exception as e:
+        print(f'[DB] save_raw_message: {e}', flush=True)
+
     # Documento xlsx de Jacob -> descarga y recarga rutas
     if msg.get('type') == 'document' and msg.get('from') == JACOB_PHONE:
         doc = msg.get('document') or {}
@@ -661,7 +704,7 @@ def _procesar_y_actualizar(msg):
     procesar_mensaje(msg)
     try:
         kpis, total = regenerar_dashboard()
-        ts  = msg.get('timestamp', 0)
+        ts   = msg.get('timestamp', 0)
         hora = fmt_hour(ts) if ts else ''
         nombre = msg.get('from_name') or msg.get('from', '?')
         print(f'[RT] {hora} {nombre} -> dashboard actualizado | BOPs={total} exit={kpis["exitosos"]} fall={kpis["fallidos"]}', flush=True)

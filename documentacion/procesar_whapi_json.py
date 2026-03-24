@@ -282,6 +282,8 @@ def procesar_dia(msgs, fecha_str, rutas_csv=None, bop_to_ruta=None):
 
 
 XLSX_MAP = {
+    '2026-03-18': 'Rutas para 18 MZO Telcel.Movistar 2025 JCR.xlsx',
+    '2026-03-19': 'rutas_19_mzo.xlsx',
     '2026-03-20': 'rutas_20_mzo.xlsx',
     '2026-03-21': 'rutas_21_mzo.xlsx',
     '2026-03-23': 'rutas_23_mzo.xlsx',

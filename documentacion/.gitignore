@@ -1,0 +1,27 @@
+# Credenciales y config local
+.env
+*.env
+
+# Datos sensibles / Excel con rutas
+rutas_*.xlsx
+asignacion_hoy.jpg
+
+# Dashboards generados (data.js contiene base64 de imágenes)
+dashboard_*/
+
+# Logs
+*.log
+uvicorn*.log
+ngrok*.log
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv/
+graficas_venv/
+
+# Archivos temporales
+rutas_descargadas_temp.xlsx
+detalles_reportados.csv
